@@ -6,6 +6,12 @@ import { api } from './services/api';
 import Quantities from './components/Quantities';
 import Products from './components/Products';
 import Partners from './components/Partners';
+import Locations from './components/Locations';
+import Dashboard from './components/Dashboard';
+import SalesOrders from './components/SalesOrders';
+import PurchaseOrders from './components/PurchaseOrders';
+import StockTransfers from './components/StockTransfers';
+
 // ... import other components
 import Login from './components/Login'; 
 
@@ -40,6 +46,11 @@ function App() {
     quantities: Quantities,
     products: Products,
     partners: Partners,
+    locations: Locations,
+    dashboard: Dashboard,
+    salesOrders: SalesOrders,
+    purchaseOrders: PurchaseOrders,
+    stockTransfers: StockTransfers,
   };
   
   // 6. Determine which component to render

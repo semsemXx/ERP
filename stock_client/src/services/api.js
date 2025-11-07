@@ -388,7 +388,7 @@ class API {
     return response.data;
   }
 
-  async getSalesOrder(orderId) {
+  async getSalegsOrder(orderId) {
     const response = await this.request('GET', `/sales-orders/${orderId}`);
     return response.data;
   }

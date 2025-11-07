@@ -1,23 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import OdooAPI from '../api/OdooAPI';
-const api = new OdooAPI();
+import { api } from '../services/api';
+
 export default function StockTransfers() {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [authenticated, setAuthenticated] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [filterType, setFilterType] = useState('all');
   const [selectedTransfer, setSelectedTransfer] = useState(null);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [confirmingTransfer, setConfirmingTransfer] = useState(false);
- 
-  // Transfer Details Modal
   const [showDetailsModal, setShowDetailsModal] = useState(false);
   const [selectedTransferDetails, setSelectedTransferDetails] = useState(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
- 
-  // Form Data
   const [formData, setFormData] = useState({
     product_id: '',
     quantity: '',
@@ -25,32 +20,13 @@ export default function StockTransfers() {
     dest_location_id: '',
     lot_id: '',
   });
-  // Stock availability info
   const [availableStock, setAvailableStock] = useState(null);
   const [checkingStock, setCheckingStock] = useState(false);
-  // Dropdown Data
   const [products, setProducts] = useState([]);
   const [locations, setLocations] = useState([]);
   const [lots, setLots] = useState([]);
   const [loadingDropdowns, setLoadingDropdowns] = useState(false);
-  // --- Authentication ---
-  useEffect(() => {
-    const checkAuth = async () => {
-      try {
-        await api.authenticate('odoo_db', 'admin', 'admin');
-        setAuthenticated(true);
-      } catch (err) {
-        setError('Authentication failed: ' + err.message);
-      }
-    };
-  
-    if (!api.isAuthenticated()) {
-      checkAuth();
-    } else {
-      setAuthenticated(true);
-    }
-  }, []);
-  // --- Load Dropdown Data ---
+
   const loadDropdownData = async () => {
     setLoadingDropdowns(true);
     try {
@@ -59,7 +35,6 @@ export default function StockTransfers() {
         api.getInternalLocations(),
         api.fetchLots()
       ]);
-    
       setProducts(Array.isArray(productsData) ? productsData : []);
       setLocations(Array.isArray(locationsData) ? locationsData : []);
       setLots(Array.isArray(lotsData) ? lotsData : []);
@@ -70,22 +45,33 @@ export default function StockTransfers() {
       setLoadingDropdowns(false);
     }
   };
-  // --- Check Stock Availability ---
+
   const checkStockAvailability = async () => {
     if (!formData.product_id || !formData.source_location_id) {
       setAvailableStock(null);
       return;
     }
-  
     setCheckingStock(true);
     try {
-      const stockInfo = await api.validateStockAvailability(
-        formData.product_id,
-        formData.source_location_id,
-        formData.quantity || 0,
-        formData.lot_id || null
+      const quantities = await api.getProductQuantities(formData.product_id);
+      const internalQuantities = quantities.filter(q => {
+        const locationName = q.location_id && Array.isArray(q.location_id) && q.location_id.length > 1
+          ? q.location_id[1]
+          : '';
+        const isExternal = locationName.includes('Partner') ||
+          locationName.includes('Customer') ||
+          locationName.includes('Vendor');
+        return !isExternal;
+      });
+      const locationStock = internalQuantities.find(q =>
+        q.location_id && Array.isArray(q.location_id) && q.location_id[0] === parseInt(formData.source_location_id)
       );
-      setAvailableStock(stockInfo);
+      const available = locationStock ? locationStock.quantity : 0;
+      const requested = parseFloat(formData.quantity) || 0;
+      setAvailableStock({
+        available: available,
+        sufficient: available >= requested
+      });
     } catch (err) {
       console.error('Failed to check stock:', err);
       setAvailableStock(null);
@@ -93,7 +79,7 @@ export default function StockTransfers() {
       setCheckingStock(false);
     }
   };
-  // Check stock whenever relevant fields change
+
   useEffect(() => {
     if (formData.product_id && formData.source_location_id) {
       const timer = setTimeout(() => {
@@ -104,161 +90,94 @@ export default function StockTransfers() {
       setAvailableStock(null);
     }
   }, [formData.product_id, formData.source_location_id, formData.quantity, formData.lot_id]);
-  // --- Load ALL Transfers ---
-const loadTransfers = async () => {
-  setLoading(true);
-  setError(null);
-  try {
-    let domain = [];
-    if (filterType === 'internal') {
-      domain = [['picking_type_id', '=', 5], ['origin', '=', false]];
-    } else if (filterType === 'receipts') {
-      domain = [['picking_type_id', '=', 1]];
-    } else if (filterType === 'deliveries') {
-      domain = [['picking_type_id', '=', 2]];
-    } else if (filterType === 'all') {
-      domain = ['|', '|',
-        ['picking_type_id', '=', 1],
-        ['picking_type_id', '=', 2],
-        '&', ['picking_type_id', '=', 5], ['origin', '=', false]
-      ];
-    }
-    
-    const data = await api.execute('stock.picking', 'search_read', [domain], {
-      fields: ['name', 'location_id', 'location_dest_id', 'state', 'picking_type_id', 'scheduled_date', 'date_done', 'origin', 'partner_id', 'move_line_ids_without_package'],
-      limit: 100,
-      order: 'id desc'
-    });
-    
-    console.log('Fetched pickings:', data[0]);
-    // Fetch detailed move lines for each picking to get actual source locations
-    const transfersWithDetails = await Promise.all(
-      data.map(async (picking) => {
+
+  const loadTransfers = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const filters = {};
+      if (filterType === 'internal') {
+        filters.picking_type_id = 5;
+      } else if (filterType === 'receipts') {
+        filters.picking_type_id = 1;
+      } else if (filterType === 'deliveries') {
+        filters.picking_type_id = 2;
+      }
+      const data = await api.fetchPickings(filters);
+
+      const pickings = Array.isArray(data) ? data : [];
+      let transfersWithDetails = pickings;
+      
+      if (pickings.length > 0) {
+        const pickingIds = pickings.map(p => p.id);
+        console.log("Fetching move lines for pickings:", pickingIds);
         try {
-          // Get move lines for this picking
-          const moveLines = await api.execute('stock.move.line', 'search_read',
-            [[['picking_id', '=', picking.id]]],
-            {
-              fields: ['product_id', 'location_id', 'location_dest_id', 'quantity'],
-              order: 'location_id asc',
-            }
-          );
+          const moveLinesResp = await api.query('stock.move.line', {
+            domain: [['picking_id', 'in', pickingIds]],
+            fields: ['product_id', 'location_id', 'location_dest_id', 'quantity', 'lot_id', 'picking_id'],
+            method: 'search_read'
+          });
           
-          return {
-            ...picking,
-            move_lines: moveLines || []
-          };
+          const moveLines = moveLinesResp.records || [];
+          console.log('Total move lines fetched:', moveLines.length);
+          
+          const grouped = moveLines.reduce((acc, line) => {
+            let pid;
+            if (Array.isArray(line.picking_id)) {
+              pid = line.picking_id[0];
+            } else if (typeof line.picking_id === 'object' && line.picking_id !== null) {
+              pid = line.picking_id.id;
+            } else {
+              pid = line.picking_id;
+            }
+            if (!acc[pid]) acc[pid] = [];
+            acc[pid].push(line);
+            return acc;
+          }, {});
+          
+          console.log("Grouped move lines by picking_id:", Object.keys(grouped).map(k => `${k}: ${grouped[k].length} lines`));
+          console.log("Picking IDs we're looking for:", pickingIds);
+          
+          transfersWithDetails = pickings.map(p => ({ 
+            ...p, 
+            move_lines: grouped[p.id] || [] 
+          }));
+          
+          console.log("Transfers with move lines counts:", transfersWithDetails.map(t => `${t.name}: ${t.move_lines.length} lines`));
         } catch (err) {
-          console.error(`Failed to load move lines for picking ${picking.id}:`, err);
-          return {
-            ...picking,
-            move_lines: []
-          };
+          console.error('Failed to load move lines in batch:', err);
+          transfersWithDetails = pickings.map(p => ({ ...p, move_lines: [] }));
         }
-      })
-    );
-        console.log('Loaded transfers with move lines:', transfersWithDetails[0]);
+      }
 
-    setItems(Array.isArray(transfersWithDetails) ? transfersWithDetails : []);
-  } catch (err) {
-    setError(String(err.message || err));
-  } finally {
-    setLoading(false);
-  }
-};
-
+      setItems(Array.isArray(transfersWithDetails) ? transfersWithDetails : []);
+    } catch (err) {
+      setError(String(err.message || err));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (!authenticated) return;
+    if (!api.isAuthenticated()) {
+      window.location.href = '/login';
+      return;
+    }
     loadDropdownData();
     loadTransfers();
-  }, [authenticated, filterType]);
-  // --- Confirm Transfer ---
+  }, [filterType]);
+
   const handleConfirmTransfer = async (transfer) => {
     setSelectedTransfer(transfer);
     setShowConfirmModal(true);
   };
+
   const executeConfirmation = async () => {
     if (!selectedTransfer) return;
-  
     setConfirmingTransfer(true);
     setError(null);
-  
     try {
-      const result = await api.execute('stock.picking', 'button_validate', [[selectedTransfer.id]]);
-    
-      if (result && typeof result === 'object' && result.res_model && result.res_id) {
-        const wizardModel = result.res_model;
-        const wizardId = result.res_id;
-      
-        if (wizardModel.includes('stock.sms') || wizardModel.includes('sms')) {
-          const smsMethodsToTry = ['send_sms', 'action_send_sms', 'action_confirm', 'action_done', 'process'];
-        
-          let smsProcessed = false;
-          for (const method of smsMethodsToTry) {
-            try {
-              const smsResult = await api.execute(wizardModel, method, [[wizardId]]);
-              smsProcessed = true;
-            
-              if (smsResult && typeof smsResult === 'object' && smsResult.res_model) {
-                if (smsResult.res_model === 'stock.immediate.transfer') {
-                  await api.execute('stock.immediate.transfer', 'process', [[smsResult.res_id]]);
-                } else if (smsResult.res_model === 'stock.backorder.confirmation') {
-                  await api.execute('stock.backorder.confirmation', 'process', [[smsResult.res_id]]);
-                }
-              }
-              break;
-            } catch (err) {
-              console.log(`SMS method ${method} failed: ${err.message}`);
-            }
-          }
-        
-          if (!smsProcessed) {
-            throw new Error('Unable to process SMS confirmation wizard. Please confirm manually in Odoo.');
-          }
-        
-          const secondValidation = await api.execute('stock.picking', 'button_validate', [[selectedTransfer.id]]);
-        
-          if (secondValidation && typeof secondValidation === 'object' && secondValidation.res_model) {
-            const nextWizardModel = secondValidation.res_model;
-            const nextWizardId = secondValidation.res_id;
-          
-            if (nextWizardModel === 'stock.immediate.transfer') {
-              await api.execute('stock.immediate.transfer', 'process', [[nextWizardId]]);
-            } else if (nextWizardModel === 'stock.backorder.confirmation') {
-              await api.execute('stock.backorder.confirmation', 'process', [[nextWizardId]]);
-            }
-          }
-        }
-        else if (wizardModel === 'stock.immediate.transfer') {
-          await api.execute('stock.immediate.transfer', 'process', [[wizardId]]);
-        }
-        else if (wizardModel === 'stock.backorder.confirmation') {
-          await api.execute('stock.backorder.confirmation', 'process', [[wizardId]]);
-        }
-        else if (wizardModel === 'stock.overprocessed.transfer') {
-          await api.execute('stock.overprocessed.transfer', 'action_confirm', [[wizardId]]);
-        }
-        else {
-          const methodsToTry = ['process', 'action_confirm', 'action_done', 'action_apply'];
-        
-          let processed = false;
-          for (const method of methodsToTry) {
-            try {
-              await api.execute(wizardModel, method, [[wizardId]]);
-              processed = true;
-              break;
-            } catch (err) {
-              console.log(`Method ${method} failed: ${err.message}`);
-            }
-          }
-        
-          if (!processed) {
-            console.warn('Could not process wizard with any known method');
-          }
-        }
-      }
-    
+      await api.validatePicking(selectedTransfer.id);
       setShowConfirmModal(false);
       setSelectedTransfer(null);
       await loadTransfers();
@@ -269,37 +188,31 @@ const loadTransfers = async () => {
       setConfirmingTransfer(false);
     }
   };
-  // --- View Transfer Details ---
+
   const handleViewDetails = async (transfer) => {
     setSelectedTransferDetails(null);
     setShowDetailsModal(true);
     setLoadingDetails(true);
-   
     try {
-      // Get move lines - these show the ACTUAL source locations
-      // Using minimal safe fields that exist in all Odoo versions
-      const moveLines = await api.execute('stock.move.line', 'search_read',
-  [[['picking_id', '=', transfer.id]]],
-  {
-    fields: ['product_id', 'location_id', 'location_dest_id', 'lot_id', 'quantity'],
-    order: 'location_id asc'
-  }
-);
-      console.log('Fetched move lines:', moveLines);
-     
-      // Try to get quantity field - different versions use different field names
-      const moveLinesFull = moveLines;
-     
-      // Also get the moves for context
-      const moves = await api.execute('stock.move', 'search_read',
-        [[['picking_id', '=', transfer.id]]],
-        { fields: ['product_id', 'product_uom_qty', 'location_id', 'location_dest_id'] }
-      );
-     
+      const moveLines = await api.query('stock.move.line', {
+        domain: [['picking_id', '=', transfer.id]],
+        fields: ['product_id', 'location_id', 'location_dest_id', 'lot_id', 'quantity', 'picking_id'],
+        method: 'search_read'
+      });
+      
+      const moves = await api.query('stock.move', {
+        domain: [['picking_id', '=', transfer.id]],
+        fields: ['product_id', 'product_uom_qty', 'location_id', 'location_dest_id'],
+        method: 'search_read'
+      });
+
+      const moveLinesData = moveLines.records || [];
+      const movesData = moves.records || [];
+      
       setSelectedTransferDetails({
         transfer: transfer,
-        moves: moves,
-        moveLines: moveLinesFull
+        moves: movesData,
+        moveLines: moveLinesData
       });
     } catch (err) {
       console.error('Failed to load transfer details:', err);
@@ -308,24 +221,27 @@ const loadTransfers = async () => {
       setLoadingDetails(false);
     }
   };
-  // --- Helper Functions ---
+
   const getTransferTypeLabel = (pickingTypeId) => {
-    switch(pickingTypeId) {
+    const id = Array.isArray(pickingTypeId) ? pickingTypeId[0] : pickingTypeId;
+    switch(id) {
       case 1: return 'Receipt';
       case 2: return 'Delivery';
       case 5: return 'Internal';
       default: return 'Transfer';
     }
   };
+
   const getTransferTypeColor = (pickingTypeId) => {
-    switch(pickingTypeId) {
+    const id = Array.isArray(pickingTypeId) ? pickingTypeId[0] : pickingTypeId;
+    switch(id) {
       case 1: return '#4CAF50';
       case 2: return '#2196F3';
       case 5: return '#FF8C00';
       default: return '#757575';
     }
   };
-  // --- Form Handlers ---
+
   const handleProductChange = async (e) => {
     const productId = e.target.value;
     setFormData(prev => ({
@@ -333,7 +249,6 @@ const loadTransfers = async () => {
       product_id: productId,
       lot_id: ''
     }));
-  
     if (productId) {
       try {
         const filteredLots = await api.fetchLotsByProduct(productId);
@@ -346,12 +261,14 @@ const loadTransfers = async () => {
       setLots(Array.isArray(lotsData) ? lotsData : []);
     }
   };
+
   const handleChange = (e) => {
     setFormData({
       ...formData,
       [e.target.name]: e.target.value
     });
   };
+
   const handleCreateNew = () => {
     setFormData({
       product_id: '',
@@ -363,6 +280,7 @@ const loadTransfers = async () => {
     setAvailableStock(null);
     setShowModal(true);
   };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setLoading(true);
@@ -373,8 +291,7 @@ const loadTransfers = async () => {
         quantity: parseFloat(formData.quantity),
         source_location_id: parseInt(formData.source_location_id),
         dest_location_id: parseInt(formData.dest_location_id),
-        picking_type_id: 5,
-        lot_id: formData.lot_id ? parseInt(formData.lot_id) : false,
+        lot_id: formData.lot_id ? parseInt(formData.lot_id) : undefined,
       };
       if (!payload.product_id || !payload.source_location_id || !payload.dest_location_id || isNaN(payload.quantity) || payload.quantity <= 0) {
         throw new Error("Product, valid locations, and a positive quantity must be provided.");
@@ -383,7 +300,6 @@ const loadTransfers = async () => {
         throw new Error("Source and destination locations cannot be the same.");
       }
       await api.createStockTransfer(payload);
-    
       setShowModal(false);
       setAvailableStock(null);
       await loadTransfers();
@@ -393,25 +309,34 @@ const loadTransfers = async () => {
       setLoading(false);
     }
   };
+
   const canConfirm = (transfer) => {
     return transfer.state === 'assigned' || transfer.state === 'confirmed';
   };
+
   const isFormValid = () => {
     return formData.product_id &&
-           formData.quantity &&
-           parseFloat(formData.quantity) > 0 &&
-           formData.source_location_id &&
-           formData.dest_location_id &&
-           formData.source_location_id !== formData.dest_location_id &&
-           availableStock &&
-           availableStock.sufficient;
+      formData.quantity &&
+      parseFloat(formData.quantity) > 0 &&
+      formData.source_location_id &&
+      formData.dest_location_id &&
+      formData.source_location_id !== formData.dest_location_id &&
+      availableStock &&
+      availableStock.sufficient;
   };
-  if (!authenticated && !error) {
-    return <div style={{ padding: '20px' }}>Authenticating...</div>;
+
+  const extractDisplayValue = (field) => {
+    if (Array.isArray(field)) return field[1];
+    if (field && typeof field === 'object') return field.name || field.display_name;
+    return field || '-';
+  };
+
+  if (!api.isAuthenticated()) {
+    return <div style={{ padding: '20px' }}>Redirecting to login...</div>;
   }
+
   return (
     <div style={{ padding: '20px', maxWidth: '1400px', margin: '0 auto' }}>
-      {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
         <div>
           <h2 style={{ margin: 0 }}>Stock Transfers</h2>
@@ -436,7 +361,7 @@ const loadTransfers = async () => {
           + Create Internal Transfer
         </button>
       </div>
-      {/* Filter Tabs */}
+
       <div style={{ marginBottom: '20px', display: 'flex', gap: '10px' }}>
         {['all', 'receipts', 'deliveries', 'internal'].map(type => (
           <button
@@ -458,14 +383,14 @@ const loadTransfers = async () => {
           </button>
         ))}
       </div>
-      {/* Loading & Error States */}
+
       {loading && <div style={{ padding: '10px', color: '#666' }}>Loading...</div>}
       {error && (
         <div style={{ color: '#d32f2f', padding: '12px', backgroundColor: '#ffebee', borderRadius: '4px', marginBottom: '20px' }}>
           Error: {error}
         </div>
       )}
-      {/* History Table */}
+
       {!loading && !error && (
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', backgroundColor: 'white', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
@@ -508,28 +433,41 @@ const loadTransfers = async () => {
                   <td style={{ padding: '12px' }}>
                     {t.move_lines && t.move_lines.length > 0 ? (
                       t.move_lines.length === 1 ? (
-                        Array.isArray(t.move_lines[0].location_id) ? t.move_lines[0].location_id[1] : '-'
+                        extractDisplayValue(t.move_lines[0].location_id)
                       ) : (
                         <div>
                           <div style={{ fontSize: '11px', color: '#666' }}>Multiple:</div>
-                          {[...new Set(t.move_lines.map(line => 
-                            Array.isArray(line.location_id) ? line.location_id[1] : 'Unknown'
-                          ))].map((loc, idx) => (
+                          {[...new Set(t.move_lines.map(line => extractDisplayValue(line.location_id)))].map((loc, idx) => (
                             <div key={idx} style={{ fontSize: '11px' }}>📍 {loc}</div>
                           ))}
                         </div>
                       )
                     ) : (
-                      Array.isArray(t.location_id) ? t.location_id[1] : '-'
+                      extractDisplayValue(t.location_id)
                     )}
                   </td>
                   <td style={{ padding: '12px', fontSize: '13px', color: '#666' }}>
                     {t.origin || '-'}
                   </td>
                   <td style={{ padding: '12px' }}>
-                    {Array.isArray(t.partner_id) ? t.partner_id[1] : '-'}
+                    {extractDisplayValue(t.partner_id)}
                   </td>
-                  <td style={{ padding: '12px' }}>{Array.isArray(t.location_dest_id) ? t.location_dest_id[1] : '-'}</td>
+                  <td style={{ padding: '12px' }}>
+                    {t.move_lines && t.move_lines.length > 0 ? (
+                      t.move_lines.length === 1 ? (
+                        extractDisplayValue(t.move_lines[0].location_dest_id)
+                      ) : (
+                        <div>
+                          <div style={{ fontSize: '11px', color: '#666' }}>Multiple:</div>
+                          {[...new Set(t.move_lines.map(line => extractDisplayValue(line.location_dest_id)))].map((loc, idx) => (
+                            <div key={idx} style={{ fontSize: '11px' }}>📍 {loc}</div>
+                          ))}
+                        </div>
+                      )
+                    ) : (
+                      extractDisplayValue(t.location_dest_id)
+                    )}
+                  </td>
                   <td style={{ padding: '12px' }}>
                     {t.date_done ? new Date(t.date_done).toLocaleDateString() :
                      t.scheduled_date ? new Date(t.scheduled_date).toLocaleDateString() : '-'}
@@ -608,7 +546,8 @@ const loadTransfers = async () => {
           </table>
         </div>
       )}
-      {/* Modal for Creating Internal Transfer */}
+
+      {/* Create Transfer Modal */}
       {showModal && (
         <div style={{
           position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.5)',
@@ -618,7 +557,6 @@ const loadTransfers = async () => {
             <h3 style={{ marginTop: 0, marginBottom: '20px' }}>Create Internal Transfer</h3>
             {loadingDropdowns && <div style={{ padding: '10px', color: '#666', marginBottom: '16px' }}>Loading form data...</div>}
             <div>
-              {/* Product */}
               <div style={{ marginBottom: '16px' }}>
                 <label style={{ display: 'block', marginBottom: '6px', fontWeight: '500' }}>
                   Product <span style={{ color: 'red' }}>*</span>
@@ -638,7 +576,7 @@ const loadTransfers = async () => {
                   ))}
                 </select>
               </div>
-              {/* Source Location */}
+
               <div style={{ marginBottom: '16px' }}>
                 <label style={{ display: 'block', marginBottom: '6px', fontWeight: '500' }}>
                   Source Location <span style={{ color: 'red' }}>*</span>
@@ -658,7 +596,7 @@ const loadTransfers = async () => {
                   ))}
                 </select>
               </div>
-              {/* Stock Availability Alert */}
+
               {checkingStock && (
                 <div style={{
                   padding: '12px',
@@ -671,6 +609,7 @@ const loadTransfers = async () => {
                   Checking stock availability...
                 </div>
               )}
+
               {availableStock && !checkingStock && (
                 <div style={{
                   padding: '12px',
@@ -688,7 +627,7 @@ const loadTransfers = async () => {
                   </div>
                 </div>
               )}
-              {/* Quantity */}
+
               <div style={{ marginBottom: '16px' }}>
                 <label style={{ display: 'block', marginBottom: '6px', fontWeight: '500' }}>
                   Quantity <span style={{ color: 'red' }}>*</span>
@@ -708,7 +647,7 @@ const loadTransfers = async () => {
                   }}
                 />
               </div>
-              {/* Destination Location */}
+
               <div style={{ marginBottom: '16px' }}>
                 <label style={{ display: 'block', marginBottom: '6px', fontWeight: '500' }}>
                   Destination Location <span style={{ color: 'red' }}>*</span>
@@ -738,7 +677,7 @@ const loadTransfers = async () => {
                   </div>
                 )}
               </div>
-              {/* Lot/Serial Number (Optional) */}
+
               <div style={{ marginBottom: '16px' }}>
                 <label style={{ display: 'block', marginBottom: '6px', fontWeight: '500' }}>
                   Lot/Serial Number (Optional)
@@ -763,7 +702,7 @@ const loadTransfers = async () => {
                   ))}
                 </select>
               </div>
-              {/* Action Buttons */}
+
               <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
                 <button
                   onClick={() => {
@@ -803,6 +742,7 @@ const loadTransfers = async () => {
           </div>
         </div>
       )}
+
       {/* Confirmation Modal */}
       {showConfirmModal && selectedTransfer && (
         <div style={{
@@ -862,6 +802,7 @@ const loadTransfers = async () => {
           </div>
         </div>
       )}
+
       {/* Transfer Details Modal */}
       {showDetailsModal && (
         <div style={{
@@ -870,13 +811,11 @@ const loadTransfers = async () => {
         }}>
           <div style={{ backgroundColor: 'white', borderRadius: '8px', padding: '24px', width: '90%', maxWidth: '900px', maxHeight: '90vh', overflowY: 'auto' }}>
             <h3 style={{ marginTop: 0, marginBottom: '16px' }}>Transfer Details - Source Locations</h3>
-           
             {loadingDetails && (
               <div style={{ padding: '20px', textAlign: 'center', color: '#666' }}>
                 Loading detailed location breakdown...
               </div>
             )}
-           
             {!loadingDetails && selectedTransferDetails && (
               <>
                 <div style={{ marginBottom: '20px', padding: '12px', backgroundColor: '#f5f5f5', borderRadius: '4px' }}>
@@ -887,7 +826,7 @@ const loadTransfers = async () => {
                     <div><strong>Origin:</strong> {selectedTransferDetails.transfer.origin}</div>
                   )}
                 </div>
-                {/* Show Move Lines (Detailed Location Breakdown) */}
+
                 {selectedTransferDetails.moveLines && selectedTransferDetails.moveLines.length > 0 ? (
                   <>
                     <h4 style={{ marginBottom: '12px', color: '#2e7d32' }}>
@@ -907,19 +846,19 @@ const loadTransfers = async () => {
                         {selectedTransferDetails.moveLines.map((line, idx) => (
                           <tr key={idx} style={{ borderBottom: '1px solid #eee' }}>
                             <td style={{ padding: '8px' }}>
-                              {Array.isArray(line.product_id) ? line.product_id[1] : 'Unknown'}
+                              {extractDisplayValue(line.product_id)}
                             </td>
                             <td style={{ padding: '8px', fontWeight: '600', color: '#1565c0' }}>
-                              📍 {Array.isArray(line.location_id) ? line.location_id[1] : 'Unknown'}
+                              📍 {extractDisplayValue(line.location_id)}
                             </td>
                             <td style={{ padding: '8px' }}>
-                              {Array.isArray(line.location_dest_id) ? line.location_dest_id[1] : 'Unknown'}
+                              {extractDisplayValue(line.location_dest_id)}
                             </td>
                             <td style={{ padding: '8px', textAlign: 'right', fontWeight: '600', color: '#2e7d32' }}>
                               {(line.quantity || 0).toFixed(2)}
                             </td>
                             <td style={{ padding: '8px' }}>
-                              {line.lot_id ? (Array.isArray(line.lot_id) ? line.lot_id[1] : line.lot_id) : '-'}
+                              {extractDisplayValue(line.lot_id)}
                             </td>
                           </tr>
                         ))}
@@ -934,7 +873,7 @@ const loadTransfers = async () => {
                     </p>
                   </div>
                 )}
-                {/* Show Moves Summary (Parent Location View) */}
+
                 {selectedTransferDetails.moves && selectedTransferDetails.moves.length > 0 && (
                   <>
                     <h4 style={{ marginBottom: '12px', color: '#666', fontSize: '14px' }}>
@@ -950,19 +889,19 @@ const loadTransfers = async () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {selectedTransferDetails.moveLines.map((line, idx) => (
+                        {selectedTransferDetails.moves.map((move, idx) => (
                           <tr key={idx} style={{ borderBottom: '1px solid #eee' }}>
                             <td style={{ padding: '6px', fontSize: '12px' }}>
-                              {Array.isArray(line.product_id) ? line.product_id[1] : 'Unknown'}
+                              {extractDisplayValue(move.product_id)}
                             </td>
                             <td style={{ padding: '6px', fontSize: '12px' }}>
-                              {Array.isArray(line.location_id) ? line.location_id[1] : 'Unknown'}
+                              {extractDisplayValue(move.location_id)}
                             </td>
                             <td style={{ padding: '6px', fontSize: '12px' }}>
-                              {Array.isArray(line.location_dest_id) ? line.location_dest_id[1] : 'Unknown'}
+                              {extractDisplayValue(move.location_dest_id)}
                             </td>
                             <td style={{ padding: '6px', fontSize: '12px', textAlign: 'right' }}>
-                              {(line.quantity || line.reserved_quantity || 0).toFixed(2)}
+                              {(move.product_uom_qty || 0).toFixed(2)}
                             </td>
                           </tr>
                         ))}
@@ -978,7 +917,7 @@ const loadTransfers = async () => {
                   setShowDetailsModal(false);
                   setSelectedTransferDetails(null);
                 }}
-                style={{ padding: '10px 20px', backgroundColor: '#2196F3', color: 'white', border: 'none', borderRadius: '4px' }}
+                style={{ padding: '10px 20px', backgroundColor: '#2196F3', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
               >
                 Close
               </button>

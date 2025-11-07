@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import OdooAPI from '../api/OdooAPI';
-
-const api = new OdooAPI();
+import { api } from '../services/api';
 
 export default function SalesOrders() {
   const [items, setItems] = useState([]);
@@ -20,23 +18,24 @@ export default function SalesOrders() {
   // Enhanced stock tracking
   const [stockDetails, setStockDetails] = useState({});
   const [loadingStockDetails, setLoadingStockDetails] = useState(false);
-  // Removed state related to stock breakdown: selectedOrder, orderStockDetails, showStockBreakdown
 
   useEffect(() => {
     const checkAuth = async () => {
       try {
-        await api.authenticate('odoo_db', 'admin', 'admin');
-        setAuthenticated(true);
+        // Check if already authenticated
+        if (api.isAuthenticated()) {
+          setAuthenticated(true);
+        } else {
+          // Try to login with default credentials
+          await api.login('admin', 'admin');
+          setAuthenticated(true);
+        }
       } catch (err) {
         setError('Authentication failed: ' + err.message);
       }
     };
     
-    if (!api.isAuthenticated()) {
-      checkAuth();
-    } else {
-      setAuthenticated(true);
-    }
+    checkAuth();
   }, []);
 
   const loadDropdownData = async () => {
@@ -75,18 +74,63 @@ export default function SalesOrders() {
     loadSalesOrders();
   }, [authenticated]);
 
-  // Load stock details for a specific product
+  // Load stock details for a specific product across all locations
   const loadStockDetailsForProduct = async (productId) => {
     if (!productId) return;
     
     try {
-      const locations = await api.getLocationsWithStock(productId);
+      // Fetch stock quantities for this product across all locations
+      const quantities = await api.getProductQuantities(productId);
+      
+      // Fetch internal locations to filter against
+      const internalLocations = await api.getInternalLocations();
+      const internalLocationIds = new Set(internalLocations.map(loc => loc.id));
+      
+      // Group by location and calculate available quantities
+      const locationMap = {};
+      
+      if (Array.isArray(quantities)) {
+        quantities.forEach(quant => {
+          const locationId = Array.isArray(quant.location_id) ? quant.location_id[0] : quant.location_id;
+          const locationName = Array.isArray(quant.location_id) ? quant.location_id[1] : `Location ${locationId}`;
+          
+          // Only process internal locations
+          if (!internalLocationIds.has(locationId)) {
+            return;
+          }
+          
+          if (!locationMap[locationId]) {
+            locationMap[locationId] = {
+              id: locationId,
+              name: locationName,
+              available_qty: 0,
+              reserved_qty: 0
+            };
+          }
+          
+          // Available = quantity - reserved_quantity
+          const qty = parseFloat(quant.quantity) || 0;
+          const reserved = parseFloat(quant.reserved_quantity) || 0;
+          
+          locationMap[locationId].available_qty += (qty - reserved);
+          locationMap[locationId].reserved_qty += reserved;
+        });
+      }
+      
+      // Convert to array and filter locations with stock > 0
+      const locations = Object.values(locationMap).filter(loc => loc.available_qty > 0);
+      
       setStockDetails(prev => ({
         ...prev,
         [productId]: locations
       }));
     } catch (err) {
       console.error('Failed to load stock details:', err);
+      // Set empty array on error
+      setStockDetails(prev => ({
+        ...prev,
+        [productId]: []
+      }));
     }
   };
 
@@ -167,6 +211,7 @@ export default function SalesOrders() {
         });
       }
     });
+    console.log('Stock validation warnings:', orderLines, warnings);
     
     return warnings;
   };
@@ -198,7 +243,7 @@ export default function SalesOrders() {
       }
       
       console.log('Creating sales order with lines:', validLines);
-      const result = await api.createSalesOrder({ 
+      await api.createSalesOrder({ 
         partner_id: parseInt(selectedCustomer), 
         order_lines: validLines 
       });
@@ -206,15 +251,12 @@ export default function SalesOrders() {
       setShowModal(false);
       await loadSalesOrders();
       
-      
     } catch (err) {
       setError('Failed to create sales order: ' + (err.message || err));
     } finally {
       setLoading(false);
     }
   };
-
-
 
   if (!authenticated && !error) return <div style={{ padding: '20px' }}>Authenticating...</div>;
 
@@ -245,12 +287,12 @@ export default function SalesOrders() {
                 <th style={{ textAlign: 'left', borderBottom: '2px solid #ddd', padding: '12px', backgroundColor: '#f5f5f5', fontWeight: '600' }}>Date</th>
                 <th style={{ textAlign: 'right', borderBottom: '2px solid #ddd', padding: '12px', backgroundColor: '#f5f5f5', fontWeight: '600' }}>Total</th>
                 <th style={{ textAlign: 'center', borderBottom: '2px solid #ddd', padding: '12px', backgroundColor: '#f5f5f5', fontWeight: '600' }}>Status</th>
-                  </tr>
+              </tr>
             </thead>
             <tbody>
               {items.length === 0 && (
                 <tr>
-                  <td colSpan={6} style={{ padding: '20px', textAlign: 'center', color: '#666' }}>No sales orders found</td>
+                  <td colSpan={5} style={{ padding: '20px', textAlign: 'center', color: '#666' }}>No sales orders found</td>
                 </tr>
               )}
               {items.map((so) => (
@@ -267,9 +309,6 @@ export default function SalesOrders() {
                     }}>
                       {so.state === 'sale' ? 'Confirmed' : so.state === 'done' ? 'Done' : so.state}
                     </span>
-                  </td>
-                  <td style={{ padding: '12px', textAlign: 'center' }}>
-                    {/* Removed View Stock Sources button */}
                   </td>
                 </tr>
               ))}
@@ -389,6 +428,12 @@ export default function SalesOrders() {
                       </div>
                     </div>
                   )}
+                  
+                  {line.product_id && locations.length === 0 && (
+                    <div style={{ fontSize: '12px', marginTop: '8px', padding: '8px', backgroundColor: '#ffebee', borderRadius: '4px', color: '#d32f2f' }}>
+                      ⚠️ No stock available for this product
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -415,9 +460,6 @@ export default function SalesOrders() {
           </div>
         </div>
       )}
-
-      {/* Removed Stock Breakdown Modal JSX */}
-      
     </div>
   );
 }
